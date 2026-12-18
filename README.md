@@ -9,6 +9,7 @@
   <a href="https://github.com/Philip-Bos/echofield-r36s/releases/latest"><b>Download</b></a> ·
   <a href="#install">Install</a> ·
   <a href="#controls">Controls</a> ·
+  <a href="#the-sequencer">Sequencer</a> ·
   <a href="#screens">Screens</a> ·
   <a href="#building">Build it yourself</a>
 </p>
@@ -18,7 +19,7 @@
   <img src="docs/img/field.gif" width="400" alt="the FIELD visualiser: the sample as a dot matrix with the grains on top">
 </p>
 
-<p align="center"><b>✓ Tested on a real R36S.</b></p>
+<p align="center"><b>✓ Tested on a real R36S</b> (version 2.0; the 2.1 sequencer is tested on desktop builds).</p>
 
 > [!NOTE]
 > **Recording from a USB audio input is not working yet** in this version. Play the factory sounds or copy your own WAV
@@ -35,6 +36,7 @@ overlaps them into one sound that keeps moving. Press **A** and it plays; move t
 
 - **Six scenes:** CLOUD, DUST, TAPE, BLOOM, PULSE and DRIFT, each a different way for grains to be born and move.
 - **The sticks are the effects:** tone, reverb, echo and shimmer, always under your thumbs.
+- **Step sequencer:** cut the sample into slices and play them on 16 steps, with swing, repeats and per-step pitch.
 - **Dice with undo:** **X** rolls a new sound that still sounds good, **B** takes it back.
 - **Four visualisers:** ORBIT, FIELD, SPECTRUM and SCOPE, switched with **SELECT**.
 - **14 ready-made sounds** on 14 factory samples, plus your own WAV files.
@@ -92,6 +94,42 @@ If A and B feel swapped on your unit: *SETTINGS → SWAP A / B*.
 | **PULSE** | soft notes on a slow euclidean clock |
 | **DRIFT** | everything wanders slowly and keeps evolving |
 
+## The sequencer
+
+<p align="center"><img src="docs/img/screens/sequencer.png" width="640" alt="the SEQUENCER screen: the sample cut into numbered slices above a row of 16 steps"></p>
+
+*START → SEQUENCER* cuts the sample into slices and plays them on 16 steps, on top of the granular texture. Pick a
+step, choose which slice it plays, and you have a rhythm made from your own sound.
+
+| Button | On the SEQUENCER screen |
+| --- | --- |
+| **D-pad ← →** | pick a step |
+| **D-pad ↑ ↓** | change the selected field (editing a silent step switches it on) |
+| **L1 / R1** | select the field |
+| **A** | step on / off |
+| **Y** | start / stop the pattern |
+| **X** | dice: a new random pattern (**SELECT + X** undoes it) |
+| **SELECT + Y** | clear the pattern |
+| **Sticks** | the effects, as on the main screen |
+
+| Field | What it does |
+| --- | --- |
+| **SLICE** | which slice of the sample the step plays (numbered on the waveform) |
+| **PITCH** | ±12 semitones for this step |
+| **LEVEL** | ghost, soft, normal or accent |
+| **REPEAT** | play the step 1 to 4 times: rolls and stutters |
+| **DIRECTION** | forwards or backwards |
+| **TEMPO** | 40 to 200 BPM; each step is a 16th note |
+| **STEPS** | pattern length, 1 to 16; odd lengths drift against the beat |
+| **SLICES** | how many slices the sample is cut into, 2 to 16 |
+| **SWING** | shuffle: every second step comes a little late |
+| **GATE** | note length; above 100% notes ring on over empty steps |
+| **SHAPE** | FLAT plays the slice as it is, PLUCK fades like a struck string, SOFT swells |
+| **BED** | how much of the granular texture plays underneath (0 = only the steps) |
+
+The slices come from the part of the sample between START and END, so *EDIT SAMPLE* chooses what gets sliced. Changing
+the sound in SOUNDS keeps your pattern and tempo. Projects and the saved session remember the pattern too.
+
 ## Screens
 
 <table>
@@ -112,8 +150,12 @@ If A and B feel swapped on your unit: *SETTINGS → SWAP A / B*.
     <td><img src="docs/img/screens/effects.png" alt="EFFECTS screen"><br><sub><b>EFFECTS</b>: tape, filter, saturation, echo, reverb, shimmer</sub></td>
   </tr>
   <tr>
+    <td><img src="docs/img/screens/sequencer.png" alt="SEQUENCER screen"><br><sub><b>SEQUENCER</b>: slices of the sample on 16 steps</sub></td>
     <td><img src="docs/img/screens/menu.png" alt="menu"><br><sub><b>MENU</b> (START)</sub></td>
+  </tr>
+  <tr>
     <td><img src="docs/img/screens/settings.png" alt="SETTINGS screen"><br><sub><b>SETTINGS</b>: grain limit, eco mode, buttons, display</sub></td>
+    <td></td>
   </tr>
 </table>
 

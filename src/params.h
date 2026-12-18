@@ -16,6 +16,8 @@ typedef enum {
     P_TAPE_WOW, P_TAPE_FLUTTER, P_TAPE_AGE, P_TAPE_NOISE,
     /* DRIFT ORACLE */
     P_OR_ON, P_OR_ROOT, P_OR_SCALE, P_OR_ACTIVITY, P_OR_AMBIG, P_OR_RANGE, P_OR_GLIDE, P_OR_DRONE, P_OR_HOLD,
+    /* SEQUENCER (pattern-level settings; the steps themselves live in the engine) */
+    P_SEQ_ON, P_SEQ_TEMPO, P_SEQ_STEPS, P_SEQ_SLICES, P_SEQ_SWING, P_SEQ_GATE, P_SEQ_SHAPE, P_SEQ_BED,
     /* global state */
     P_MODE, P_PLAY, P_FREEZE,
     P_COUNT
@@ -43,6 +45,8 @@ extern const char *const g_scale_names[];
 extern const int g_scale_count;
 extern const char *const g_note_names[12];
 extern const char *const g_window_names[];
+extern const char *const g_seq_shape_names[];
+static inline bool ef_param_is_seq(int id) { return id >= P_SEQ_ON && id <= P_SEQ_BED; }
 
 typedef struct { int n; int deg[12]; } EfScale;
 extern const EfScale g_scales[];

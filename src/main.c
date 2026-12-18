@@ -236,13 +236,14 @@ int main(int argc, char **argv) {
     if (shots) {   /* documentation / visual test mode: render each screen to BMP */
         static const struct { EfScreen s; int vis, page; const char *name; } list[] = {
             {SCR_MAIN, 0, 0, "main"}, {SCR_MAIN, 1, 1, "main_field"}, {SCR_MAIN, 2, 2, "main_spectrum"}, {SCR_MAIN, 3, 3, "main_scope"},
-            {SCR_SAMPLES, 0, 0, "samples"}, {SCR_PRESETS, 0, 0, "sounds"}, {SCR_EDIT, 0, 0, "edit"}, {SCR_FX, 0, 0, "effects"},
+            {SCR_SAMPLES, 0, 0, "samples"}, {SCR_PRESETS, 0, 0, "sounds"}, {SCR_EDIT, 0, 0, "edit"}, {SCR_SEQ, 0, 0, "sequencer"}, {SCR_FX, 0, 0, "effects"},
             {SCR_SETTINGS, 0, 0, "settings"}, {SCR_HELP, 0, 0, "help"}, {SCR_MENU, 0, 0, "menu"}};
         double t0 = ef_now_s();
         while (a->job_busy && ef_now_s() - t0 < 10) { ui_update(a, 0.03); SDL_Delay(20); }
         for (int i = 0; i < EF_ARRAY_LEN(list); i++) {
             a->S.visualiser = list[i].vis;
             a->page = list[i].page;
+            if (list[i].s == SCR_SEQ) { ef_param_set(&a->P, P_SEQ_ON, 1); ef_param_set(&a->P, P_SEQ_BED, 0.3f); a->sel[SCR_SEQ] = 4; }
             if (list[i].s == SCR_MENU) { a->menu_return = SCR_MAIN; a->scr = SCR_MENU; }
             else ui_open_screen(a, list[i].s);
             a->toast_until = 0;

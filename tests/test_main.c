@@ -322,6 +322,65 @@ static void test_engine(void) {
     ef_engine_free(&E);
 }
 
+static void test_sequencer(void) {
+    SECTION("sequencer");
+    uint32_t w = ef_seq_pack(true, 13, -7, 1, true, 3);
+    CHECK(ef_seq_on(w) && ef_seq_slice(w) == 13 && ef_seq_pitch(w) == -7 && ef_seq_level(w) == 1 && ef_seq_rev(w) && ef_seq_repeat(w) == 3, "step packing round trip");
+    w = ef_seq_pack(false, 99, 40, 9, false, 9);
+    CHECK(!ef_seq_on(w) && ef_seq_slice(w) == 15 && ef_seq_pitch(w) == 12 && ef_seq_level(w) == 3 && ef_seq_repeat(w) == 4, "step packing clamps");
+    static EfParams P;
+    ef_params_defaults(&P);
+    static EfEngine E;
+    CHECK(ef_engine_init(&E, 48000, &P), "engine init");
+    EfSample *s = make_tone(48000 * 2, 1, 48000, 330);
+    ef_engine_set_sample(&E, s);
+    float *buf = malloc(sizeof(float) * 48000 * 4 * 2);
+    /* only the steps (BED 0): 120 BPM, one note on every beat */
+    ef_param_set(&P, P_SEQ_ON, 1); ef_param_set(&P, P_SEQ_BED, 0); ef_param_set(&P, P_SEQ_TEMPO, 120);
+    ef_param_set(&P, P_SPACE, 0); ef_param_set(&P, P_DLY_MIX, 0); ef_param_set(&P, P_SHIMMER, 0); ef_param_set(&P, P_TAPE, 0);
+    for (int i = 0; i < 16; i++) atomic_store(&E.seq_steps[i], ef_seq_pack(i % 4 == 0, i / 4, 0, 3, false, 1));
+    ef_param_set(&P, P_SEQ_GATE, 0.5f);
+    render_n(&E, buf, 48000 * 4);
+    float mx;
+    CHECK(all_finite(buf, 48000 * 4 * 2, &mx) && mx <= 1.0f, "sequencer output finite & bounded");
+    int notes = atomic_load(&E.seq_note_count);
+    CHECK(notes >= 7 && notes <= 9, "4 s at 120 BPM, one note per beat -> 8 notes (%d)", notes);
+    /* rhythm: the half step after each note (gate 50%) is much quieter than the note */
+    double on = 0, off = 0;
+    for (int b = 1; b < 7; b++) {
+        int t = b * 24000 + 400;          /* note start (+ 8 ms) */
+        on += rms(buf + (size_t)t * 2, 2400);
+        off += rms(buf + (size_t)(t + 9000) * 2, 2400);
+    }
+    CHECK(on > 0.02 && off < on * 0.25, "notes are separated by silence (on %f off %f)", on, off);
+    CHECK(atomic_load(&E.seq_pos) >= 0, "step position reported while playing");
+    /* repeats: x4 gives four notes per step */
+    for (int i = 0; i < 16; i++) atomic_store(&E.seq_steps[i], ef_seq_pack(i == 0, 0, 0, 2, false, 4));
+    ef_param_set(&P, P_SEQ_ON, 0); render_n(&E, buf, 512);   /* stop + start: the pattern restarts at step 1 */
+    ef_param_set(&P, P_SEQ_ON, 1);
+    atomic_store(&E.seq_note_count, 0);
+    render_n(&E, buf, 48000 * 2 - 2000);   /* one bar at 120 BPM (minus a little: no second downbeat) */
+    notes = atomic_load(&E.seq_note_count);
+    CHECK(notes >= 4 && notes <= 5, "REPEAT x4 plays four notes (%d)", notes);
+    /* every slice, reversed and pitched, at the region edges: stays bounded */
+    for (int i = 0; i < 16; i++) atomic_store(&E.seq_steps[i], ef_seq_pack(true, i, i % 2 ? 12 : -12, 3, i % 3 == 0, 1 + i % 4));
+    ef_param_set(&P, P_SEQ_SLICES, 16); ef_param_set(&P, P_SEQ_GATE, 2.0f); ef_param_set(&P, P_SEQ_TEMPO, 200); ef_param_set(&P, P_SEQ_BED, 1);
+    atomic_store(&E.region_a, 0.9f); atomic_store(&E.region_b, 1.0f); atomic_store(&E.region_reverse, 1);
+    render_n(&E, buf, 48000 * 3);
+    CHECK(all_finite(buf, 48000 * 3 * 2, &mx) && mx <= 1.0f, "edge cases finite & bounded");
+    CHECK(ef_engine_count_active(&E) <= EF_MAX_GRAINS, "voices within the pool");
+    /* stop: position cleared, audition still plays one note */
+    ef_param_set(&P, P_SEQ_ON, 0);
+    render_n(&E, buf, 4800);
+    CHECK(atomic_load(&E.seq_pos) == -1, "stopping clears the step position");
+    atomic_store(&E.seq_note_count, 0);
+    atomic_store(&E.seq_audition, ef_seq_pack(true, 2, 0, 3, false, 1) | 0x80000000u);
+    render_n(&E, buf, 4800);
+    CHECK(atomic_load(&E.seq_note_count) == 1, "audition plays one note");
+    free(buf);
+    ef_engine_free(&E);
+}
+
 static void test_store(void) {
     SECTION("presets / projects / settings / randomizer");
     static EfParams P, Q;
@@ -349,12 +408,15 @@ static void test_store(void) {
     ef_strlcpy(pr.name, "proj", sizeof pr.name);
     ef_strlcpy(pr.sample_path, "/nonexistent/sample.wav", sizeof pr.sample_path);
     pr.region_a = 0.1f; pr.region_b = 0.7f; pr.reverse = true; pr.locks[P_SPACE] = true; pr.locks[P_PITCH] = true;
+    for (int i = 0; i < 16; i++) pr.seq[i] = ef_seq_pack(i % 3 == 0, i, i - 8, i % 4, i % 2, 1 + i % 4);
+    pr.has_seq = true;
     char pp[EF_PATH_MAX]; tmp_path(pp, sizeof pp, "p.efproj");
     CHECK(ef_project_save(pp, &pr, &P), "save project");
     EfProject pr2; ef_params_defaults(&Q);
     CHECK(ef_project_load(pp, &pr2, &Q, err, sizeof err), "load project: %s", err);
     CHECK(fabsf(pr2.region_a - 0.1f) < 1e-5f && fabsf(pr2.region_b - 0.7f) < 1e-5f && pr2.reverse && pr2.locks[P_SPACE] && pr2.locks[P_PITCH] && !pr2.locks[P_TEXTURE], "project fields");
     CHECK(!strcmp(pr2.sample_path, "/nonexistent/sample.wav") && !ef_file_exists(pr2.sample_path), "missing sample reference detectable");
+    CHECK(pr2.has_seq && !memcmp(pr2.seq, pr.seq, sizeof pr.seq), "sequencer pattern round trip");
     char bad[EF_PATH_MAX]; tmp_path(bad, sizeof bad, "bad.efproj");
     ef_write_text_file_atomic(bad, "format=something-else\n");
     CHECK(!ef_project_load(bad, &pr2, &Q, err, sizeof err), "foreign file rejected");
@@ -605,6 +667,7 @@ int main(int argc, char **argv) {
     ef_paths_init(data);
     test_wav();
     test_engine();
+    test_sequencer();
     test_store();
     test_discovery();
     test_capture_alsa();

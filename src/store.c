@@ -186,6 +186,11 @@ bool ef_project_save(const char *path, const EfProject *pr, const EfParams *p) {
     bool first = true;
     for (int i = 0; i < P_COUNT; i++) if (pr->locks[i]) { append(&b, &l, &c, "%s%s", first ? "" : ",", g_param_info[i].key); first = false; }
     append(&b, &l, &c, "\n");
+    if (pr->has_seq) {
+        append(&b, &l, &c, "seq=");
+        for (int i = 0; i < 16; i++) append(&b, &l, &c, "%s%x", i ? "," : "", (unsigned)pr->seq[i]);
+        append(&b, &l, &c, "\n");
+    }
     append_params(&b, &l, &c, p);
     if (!b) return false;
     bool ok = ef_write_text_file_atomic(path, b);
@@ -206,6 +211,19 @@ static void proj_kv(void *vctx, const char *section, const char *k, const char *
     else if (!strcmp(k, "region_b")) pr->region_b = (float)strtod(v, NULL);
     else if (!strcmp(k, "reverse")) pr->reverse = atoi(v) != 0;
     else if (!strcmp(k, "normalize")) pr->normalize = atoi(v) != 0;
+    else if (!strcmp(k, "seq")) {
+        const char *q = v;
+        int i = 0;
+        while (*q && i < 16) {
+            char *end;
+            long w = strtol(q, &end, 16);
+            if (end == q) break;
+            pr->seq[i++] = (uint32_t)(w & 0x7fffu);
+            q = end;
+            while (*q == ',' || *q == ' ') q++;
+        }
+        pr->has_seq = i == 16;
+    }
     else if (!strcmp(k, "locks")) {
         char tmp[1024]; ef_strlcpy(tmp, v, sizeof tmp);
         char *s = tmp;

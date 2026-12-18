@@ -10,7 +10,22 @@
 #define EF_SUBBLOCK 128
 #define EF_WIN_N 1024
 #define EF_SCOPE_N 1024        /* output history for the visualisers (power of two) */
-enum { WIN_HANN, WIN_TUKEY, WIN_PERC, WIN_SWELL, WIN_GAUSS, WIN_COUNT };
+enum { WIN_HANN, WIN_TUKEY, WIN_PERC, WIN_SWELL, WIN_GAUSS, WIN_GATE, WIN_COUNT };   /* WIN_GATE: sequencer notes */
+
+/* SEQUENCER steps: one packed word per step, written by the UI, read by the audio thread.
+   bit 0 on, 1-4 slice, 5-9 pitch+12, 10-11 level, 12 reverse, 13-14 repeats-1 */
+#define EF_SEQ_MAX 16
+static inline bool ef_seq_on(uint32_t w) { return w & 1u; }
+static inline int ef_seq_slice(uint32_t w) { return (int)((w >> 1) & 15u); }
+static inline int ef_seq_pitch(uint32_t w) { return (int)((w >> 5) & 31u) - 12; }
+static inline int ef_seq_level(uint32_t w) { return (int)((w >> 10) & 3u); }
+static inline bool ef_seq_rev(uint32_t w) { return (w >> 12) & 1u; }
+static inline int ef_seq_repeat(uint32_t w) { return 1 + (int)((w >> 13) & 3u); }
+static inline uint32_t ef_seq_pack(bool on, int slice, int pitch, int level, bool rev, int repeat) {
+    return (on ? 1u : 0u) | ((uint32_t)EF_CLAMP(slice, 0, 15) << 1) | ((uint32_t)(EF_CLAMP(pitch, -12, 12) + 12) << 5) |
+           ((uint32_t)EF_CLAMP(level, 0, 3) << 10) | (rev ? 1u << 12 : 0u) | ((uint32_t)(EF_CLAMP(repeat, 1, 4) - 1) << 13);
+}
+void ef_seq_default_pattern(uint32_t *steps);
 
 typedef struct {
     bool active;
@@ -23,6 +38,9 @@ typedef struct {
     float zl, zr;
     float roff;                /* right-channel read offset (frames): stereo from mono */
     float vis_pitch;
+    bool seq;                  /* a sequencer note (choked by the next one) */
+    float rel, rel_step;       /* quick release when choked */
+    float atk, atk_step;       /* sequencer notes: at least 2 ms fade in, however short the note */
 } EfGrain;
 
 typedef struct {
@@ -105,6 +123,17 @@ typedef struct EfEngine {
     int tape_k;                /* next tape head to spawn from */
     double pulse_acc; int pulse_step; float step_pos[16]; int step_oct[16]; int pulse_rot;
     float play_gain;
+    /* sequencer */
+    _Atomic uint32_t seq_steps[EF_SEQ_MAX];
+    _Atomic uint32_t seq_audition;   /* UI request: play this step once (bit 31 = pending) */
+    double seq_acc, seq_rat_acc, seq_rat_int;
+    int seq_step, seq_rat_left;
+    uint32_t seq_cur;
+    bool seq_running;
+    float bed_gain;            /* granular texture level under the pattern */
+    _Atomic int seq_pos;       /* step playing now, -1 when stopped (UI) */
+    _Atomic int seq_slice_ui;  /* slice of the last note (UI) */
+    _Atomic int seq_note_count;
     /* smoothed macro values */
     float sm[P_COUNT];
     EfOracle oracle;

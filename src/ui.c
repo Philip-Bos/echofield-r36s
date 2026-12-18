@@ -5,6 +5,7 @@
  *           left stick: TONE (left/right) + REVERB (up/down)
  *           right stick: ECHO (left/right) + SHIMMER (up/down)
  *           SELECT next visualiser   R2 samples   START menu   SELECT+START quit
+ *   SEQ     left/right step, up/down change the field, L1/R1 field, A step on/off, X dice, Y start/stop
  *   LISTS   up/down select, A confirm, B back, other buttons as shown in the hint bar
  */
 #include "app.h"
@@ -30,15 +31,16 @@ static const int k_fx_page[] = {P_SPACE, P_REV_SIZE, P_REV_DAMP, P_SHIMMER, P_DL
 static const int k_oracle_page[] = {P_OR_ON, P_OR_ROOT, P_OR_SCALE, P_OR_ACTIVITY, P_OR_AMBIG, P_OR_RANGE, P_OR_GLIDE, P_OR_DRONE, P_OR_HOLD};
 enum { CA_NONE, CA_QUIT, CA_DELETE_FILE, CA_DELETE_PRESET, CA_DELETE_PROJECT };
 
-static const char *const k_menu[] = {"SAMPLES", "SOUNDS", "EDIT SAMPLE", "GRAIN", "EFFECTS", "DRIFT ORACLE",
+static const char *const k_menu[] = {"SAMPLES", "SOUNDS", "SEQUENCER", "EDIT SAMPLE", "GRAIN", "EFFECTS", "DRIFT ORACLE",
                                      "PROJECTS", "SETTINGS", "DIAGNOSTICS", "HELP", "QUIT"};
 static const char *const k_menu_desc[] = {
     "factory sounds and your own WAV files", "ready-made ambient patches, save your own",
+    "play slices of the sample in a rhythm",
     "trim, reverse, normalize, render a new sample", "every grain setting",
     "reverb, shimmer, echo, filter, tape", "generative harmony: key, scale, chance",
     "save and restore whole sessions", "quality, buttons, display",
     "audio, CPU and system information", "controls and tips", "save and exit"};
-static const EfScreen k_menu_scr[] = {SCR_SAMPLES, SCR_PRESETS, SCR_EDIT, SCR_GRAIN, SCR_FX, SCR_ORACLE,
+static const EfScreen k_menu_scr[] = {SCR_SAMPLES, SCR_PRESETS, SCR_SEQ, SCR_EDIT, SCR_GRAIN, SCR_FX, SCR_ORACLE,
                                       SCR_PROJECTS, SCR_SETTINGS, SCR_DIAG, SCR_HELP, SCR_COUNT};
 
 static Col accent(App *a) { (void)a; return col(C_ORANGE, 255); }
@@ -205,10 +207,16 @@ static void job_poll(App *a) {
     }
 }
 
+/* ------------------------------------------------------------------ sequencer pattern */
+static uint32_t seq_get(App *a, int i) { return atomic_load(&a->E.seq_steps[i]); }
+static void seq_set(App *a, int i, uint32_t w) { atomic_store(&a->E.seq_steps[i], w); a->dirty = true; }
+static void seq_to_project(App *a, EfProject *pr) { for (int i = 0; i < 16; i++) pr->seq[i] = seq_get(a, i); pr->has_seq = true; }
+
 /* ------------------------------------------------------------------ session */
 void app_save_session(App *a) {
     EfProject pr;
     memset(&pr, 0, sizeof pr);
+    seq_to_project(a, &pr);
     ef_strlcpy(pr.name, "last session", sizeof pr.name);
     ef_strlcpy(pr.sample_path, a->sample_path, sizeof pr.sample_path);
     pr.region_a = a->region_a; pr.region_b = a->region_b; pr.reverse = a->reverse; pr.normalize = a->normalize;
@@ -223,6 +231,7 @@ static void load_project(App *a, const char *path, bool quiet) {
     if (!ef_project_load(path, &pr, &a->P, err, sizeof err)) { if (!quiet) ui_toast(a, col(C_ERR, 255), "Project: %s", err); return; }
     memcpy(a->locks, pr.locks, sizeof a->locks);
     ef_param_set(&a->P, P_PLAY, 1);
+    if (pr.has_seq) for (int i = 0; i < 16; i++) seq_set(a, i, pr.seq[i]);
     if (pr.sample_path[0] && ef_file_exists(pr.sample_path)) {
         if (!strcmp(pr.sample_path, a->sample_path)) {
             a->region_a = pr.region_a; a->region_b = pr.region_b; a->reverse = pr.reverse; a->normalize = pr.normalize;
@@ -314,7 +323,7 @@ static void do_undo(App *a) {
     if (!a->has_undo) { ui_toast(a, col(C_DIM, 255), "Nothing to undo"); return; }
     float cur[P_COUNT];
     for (int i = 0; i < P_COUNT; i++) cur[i] = get_param(a, i);
-    for (int i = 0; i < P_COUNT; i++) if (i != P_PLAY) ef_param_set(&a->P, i, a->undo[i]);
+    for (int i = 0; i < P_COUNT; i++) if (i != P_PLAY && !ef_param_is_seq(i)) ef_param_set(&a->P, i, a->undo[i]);
     memcpy(a->undo, cur, sizeof cur);
     ui_toast(a, col(C_WHITE, 255), "Undo dice");
 }
@@ -336,6 +345,7 @@ static float step_mult(App *a, EfButton b) {
 static void adjust_param(App *a, int id, int dir, EfButton b) {
     const EfParamInfo *pi = &g_param_info[id];
     float v = get_param(a, id);
+    if (id == P_SEQ_TEMPO) { set_param(a, id, v + dir * step_mult(a, b)); return; }
     if (pi->kind == PF_ENUM || pi->kind == PF_BOOL || pi->kind == PF_INT) {
         float nv = v + dir;
         if (nv > pi->max) nv = pi->kind == PF_ENUM ? pi->min : pi->max;
@@ -404,8 +414,11 @@ static void apply_sound(App *a, int i, bool with_sample) {
     if (i < 0 || i >= a->npresets) return;
     EfPresetEntry *pe = &a->presets[i];
     char ref[EF_PATH_MAX] = "", err[128] = "";
+    float keep[P_COUNT];   /* a sound changes the timbre, not the rhythm: keep the sequencer settings */
+    for (int k = P_SEQ_ON; k <= P_SEQ_BED; k++) keep[k] = get_param(a, k);
     bool ok = pe->factory ? ef_preset_apply_factory(pe->factory_idx, &a->P, ref, sizeof ref)
                           : ef_preset_apply_file(pe->path, &a->P, ref, sizeof ref, err, sizeof err);
+    for (int k = P_SEQ_ON; k <= P_SEQ_BED; k++) ef_param_set(&a->P, k, keep[k]);
     if (!ok) { ui_toast(a, col(C_ERR, 255), "Sound: %s", err); return; }
     ef_param_set(&a->P, P_PLAY, 1);
     ef_strlcpy(a->preset_name, pe->name, sizeof a->preset_name);
@@ -414,6 +427,100 @@ static void apply_sound(App *a, int i, bool with_sample) {
         if (ef_file_exists(ref)) app_load_sample_async(a, ref);
         else ui_toast(a, col(C_WARN, 255), "Sample missing (%s) - keeping current sample", ef_basename(ref));
     } else ui_toast(a, col(C_WHITE, 255), "%s%s", pe->name, with_sample ? "" : " on your sample");
+}
+
+/* ------------------------------------------------------------------ sequencer screen */
+enum { SF_SLICE, SF_PITCH, SF_LEVEL, SF_REPEAT, SF_DIR, SF_STEP_N,
+       SF_TEMPO = SF_STEP_N, SF_STEPS, SF_SLICES, SF_SWING, SF_GATE, SF_SHAPE, SF_BED, SF_COUNT };
+static const char *const k_seq_field[SF_COUNT] = {"SLICE", "PITCH", "LEVEL", "REPEAT", "DIRECTION",
+                                                  "TEMPO", "STEPS", "SLICES", "SWING", "GATE", "SHAPE", "BED"};
+static const int k_seq_field_param[SF_COUNT] = {-1, -1, -1, -1, -1, P_SEQ_TEMPO, P_SEQ_STEPS, P_SEQ_SLICES,
+                                                P_SEQ_SWING, P_SEQ_GATE, P_SEQ_SHAPE, P_SEQ_BED};
+static const char *const k_seq_field_help[SF_STEP_N] = {
+    "Which slice of the sample this step plays. The slices are numbered on the waveform above.",
+    "Transpose this step in semitones, on top of the main PITCH knob.",
+    "How loud this step is: GHOST, SOFT, NORMAL or ACCENT.",
+    "Plays the step 1 to 4 times within its length: rolls and stutters.",
+    "Plays the slice forwards or backwards.",
+};
+static const char *const k_seq_level[4] = {"GHOST", "SOFT", "NORMAL", "ACCENT"};
+
+static bool seq_playing(App *a) { return atomic_load(&a->E.seq_pos) >= 0; }
+
+static void seq_audition(App *a, uint32_t w) {
+    if (seq_playing(a) || !ef_seq_on(w) || get_param(a, P_PLAY) < 0.5f) return;
+    atomic_store(&a->E.seq_audition, w | 0x80000000u);
+}
+
+static void seq_save_undo(App *a) {
+    for (int i = 0; i < 16; i++) a->seq_undo[i] = seq_get(a, i);
+    a->seq_has_undo = true;
+}
+
+static void seq_undo(App *a) {
+    if (!a->seq_has_undo) { ui_toast(a, col(C_DIM, 255), "Nothing to undo"); return; }
+    uint32_t cur[16];
+    for (int i = 0; i < 16; i++) cur[i] = seq_get(a, i);
+    for (int i = 0; i < 16; i++) seq_set(a, i, a->seq_undo[i]);
+    memcpy(a->seq_undo, cur, sizeof cur);
+    ui_toast(a, col(C_WHITE, 255), "Pattern restored");
+}
+
+/* a rhythm that still sounds like music: strong beats likely, offbeats sparser,
+   slices follow a short motif, the odd octave, roll or reversed slice */
+static void seq_dice(App *a) {
+    seq_save_undo(a);
+    EfRng *r = &a->rng;
+    int slices = (int)get_param(a, P_SEQ_SLICES);
+    float dens = 0.3f + 0.4f * ef_rng_f(r);
+    int motif[4];
+    for (int k = 0; k < 4; k++) motif[k] = (int)(ef_rng_f(r) * slices) % slices;
+    for (int i = 0; i < 16; i++) {
+        float p = i % 4 == 0 ? 0.85f : (i % 2 == 0 ? dens + 0.1f : dens * 0.6f);
+        bool on = ef_rng_f(r) < p;
+        int slice = ef_rng_f(r) < 0.7f ? motif[(i / 2) % 4] : (int)(ef_rng_f(r) * slices) % slices;
+        int pitch = 0;
+        float q = ef_rng_f(r);
+        if (q < 0.08f) pitch = 12; else if (q < 0.13f) pitch = 7; else if (q < 0.16f) pitch = -12;
+        int level = i % 4 == 0 ? 3 : (ef_rng_f(r) < 0.3f ? 1 : 2);
+        int rep = ef_rng_f(r) < 0.1f ? (ef_rng_f(r) < 0.7f ? 2 : 3) : 1;
+        seq_set(a, i, ef_seq_pack(on, slice, pitch, level, ef_rng_f(r) < 0.1f, rep));
+    }
+    ui_toast(a, col(C_WHITE, 255), "New pattern %s SELECT+X undoes", G_MIDDOT);
+}
+
+static void seq_clear(App *a) {
+    seq_save_undo(a);
+    for (int i = 0; i < 16; i++) seq_set(a, i, seq_get(a, i) & ~1u);
+    ui_toast(a, col(C_DIM, 255), "Pattern cleared %s SELECT+X undoes", G_MIDDOT);
+}
+
+static void seq_toggle_run(App *a) {
+    bool on = get_param(a, P_SEQ_ON) < 0.5f;
+    set_param(a, P_SEQ_ON, on ? 1 : 0);
+    if (on) set_param(a, P_PLAY, 1);
+    ui_toast(a, col(on ? C_GREEN : C_DIM, 255), on ? "Sequencer on" : "Sequencer off");
+}
+
+/* change the selected field: a step value for the cursor step, or a pattern setting */
+static void seq_change(App *a, int dir, EfButton b) {
+    int f = a->seq_field;
+    if (f >= SF_STEP_N) { adjust_param(a, k_seq_field_param[f], dir, b); return; }
+    int i = a->sel[SCR_SEQ];
+    uint32_t w = seq_get(a, i);
+    int slice = ef_seq_slice(w), pitch = ef_seq_pitch(w), level = ef_seq_level(w), rep = ef_seq_repeat(w);
+    bool rev = ef_seq_rev(w);
+    int slices = (int)get_param(a, P_SEQ_SLICES);
+    switch (f) {
+    case SF_SLICE: slice = (EF_MIN(slice, slices - 1) + dir + slices) % slices; break;
+    case SF_PITCH: pitch = EF_CLAMP(pitch + dir, -12, 12); break;
+    case SF_LEVEL: level = EF_CLAMP(level + dir, 0, 3); break;
+    case SF_REPEAT: rep = EF_CLAMP(rep + dir, 1, 4); break;
+    case SF_DIR: rev = !rev; break;
+    }
+    w = ef_seq_pack(true, slice, pitch, level, rev, rep);   /* editing a silent step switches it on */
+    seq_set(a, i, w);
+    seq_audition(a, w);
 }
 
 /* ------------------------------------------------------------------ button handling */
@@ -429,7 +536,8 @@ static void handle(App *a, EfButton b) {
         return;
     }
     if (b == B_START && a->down[B_SELECT]) { a->select_used = true; request_quit(a); return; }
-    if (b == B_X && a->down[B_SELECT]) { a->select_used = true; do_undo(a); return; }
+    if (b == B_X && a->down[B_SELECT]) { a->select_used = true; if (a->scr == SCR_SEQ) seq_undo(a); else do_undo(a); return; }
+    if (b == B_Y && a->down[B_SELECT] && a->scr == SCR_SEQ) { a->select_used = true; seq_clear(a); return; }
     if (b == B_START) {
         if (a->scr == SCR_MENU) a->scr = a->menu_return;
         else { a->menu_return = SCR_MAIN; stop_preview(a); a->scr = SCR_MENU; }
@@ -494,6 +602,30 @@ static void handle(App *a, EfButton b) {
             static const EfScreen ring[3] = {SCR_GRAIN, SCR_FX, SCR_ORACLE};
             int k = a->scr == SCR_GRAIN ? 0 : (a->scr == SCR_FX ? 1 : 2);
             a->scr = ring[(k + (b == B_R1 ? 1 : 2)) % 3];
+        }
+        break;
+    }
+    case SCR_SEQ: {
+        int *s = &a->sel[SCR_SEQ];
+        *s = EF_CLAMP(*s, 0, 15);
+        switch (b) {
+        case B_LEFT: *s = (*s + 15) % 16; break;
+        case B_RIGHT: *s = (*s + 1) % 16; break;
+        case B_UP: seq_change(a, 1, b); break;
+        case B_DOWN: seq_change(a, -1, b); break;
+        case B_L1: a->seq_field = (a->seq_field + SF_COUNT - 1) % SF_COUNT; break;
+        case B_R1: a->seq_field = (a->seq_field + 1) % SF_COUNT; break;
+        case B_A: {
+            uint32_t w = seq_get(a, *s) ^ 1u;
+            seq_set(a, *s, w);
+            seq_audition(a, w);
+            break;
+        }
+        case B_X: seq_dice(a); break;
+        case B_Y: seq_toggle_run(a); break;
+        case B_L2: set_param(a, P_FREEZE, get_param(a, P_FREEZE) > 0.5f ? 0 : 1); break;
+        case B_B: a->scr = SCR_MAIN; break;
+        default: break;
         }
         break;
     }
@@ -607,6 +739,7 @@ static void handle(App *a, EfButton b) {
                 ef_strlcpy(pr.sample_path, a->sample_path, sizeof pr.sample_path);
                 pr.region_a = a->region_a; pr.region_b = a->region_b; pr.reverse = a->reverse; pr.normalize = a->normalize;
                 memcpy(pr.locks, a->locks, sizeof pr.locks);
+                seq_to_project(a, &pr);
                 if (ef_project_save(p, &pr, &a->P)) ui_toast(a, col(C_WHITE, 255), "Project saved: %s", nm);
                 else ui_toast(a, col(C_ERR, 255), "Could not save project");
                 refresh_projects(a);
@@ -667,7 +800,7 @@ void ui_poll_repeat(App *a) {
     for (int i = 0; i < 4; i++) {
         EfButton b = rep[i];
         if (a->down[b] && now >= a->repeat_t[b] && !a->confirm_open) {
-            bool turning = (a->scr == SCR_MAIN && (b == B_UP || b == B_DOWN)) ||
+            bool turning = ((a->scr == SCR_MAIN || (a->scr == SCR_SEQ && a->seq_field >= SF_STEP_N)) && (b == B_UP || b == B_DOWN)) ||
                            ((a->scr == SCR_GRAIN || a->scr == SCR_FX || a->scr == SCR_ORACLE || a->scr == SCR_EDIT) && (b == B_LEFT || b == B_RIGHT));
             a->repeat_t[b] = now + (turning ? 0.05 : 0.12);
             handle(a, b);
@@ -706,7 +839,7 @@ void ui_update(App *a, double dt) {
 #define DZ(v) (fabsf(v) < dz ? 0.0f : ((v) - ((v) > 0 ? dz : -dz)) / (1.0f - dz))
     float st[4] = {DZ(a->axis[0]), -DZ(a->axis[1]), DZ(a->axis[2]), -DZ(a->axis[3])};
 #undef DZ
-    bool active = a->scr == SCR_MAIN && !a->confirm_open;
+    bool active = (a->scr == SCR_MAIN || a->scr == SCR_SEQ) && !a->confirm_open;   /* effects stay at hand while you build a pattern */
     for (int i = 0; i < 4; i++) {
         a->stick_vis[i] = active ? st[i] : 0.0f;
         if (!active || st[i] == 0.0f) continue;
@@ -883,6 +1016,17 @@ static void draw_main(App *a) {
         bool flash = ef_now_s() < a->oracle_flash_until;
         draw_textf(F_TINY, SCREEN_W - 14, vy + 18, col(C_ORANGE, 255), AL_RIGHT, "ORACLE %s %s %s %s", g_note_names[(int)get_param(a, P_OR_ROOT)],
                    g_scale_names[(int)get_param(a, P_OR_SCALE)], G_NOTE, flash ? a->oracle_flash : g_note_names[note]);
+    }
+    if (get_param(a, P_SEQ_ON) > 0.5f) {   /* the pattern, small, under the scene name */
+        int len = (int)get_param(a, P_SEQ_STEPS), pos = atomic_load(&a->E.seq_pos);
+        int sx = 320 - (16 * 11) / 2;
+        draw_textf(F_TINY, sx - 10, vy + 4, col(C_DIM, 255), AL_RIGHT, "SEQ %d", (int)get_param(a, P_SEQ_TEMPO));
+        for (int i = 0; i < 16; i++) {
+            int x = sx + i * 11;
+            uint32_t w = seq_get(a, i);
+            Col c = i >= len ? col(C_GRID, 255) : (i == pos ? col(C_ORANGE, 255) : (ef_seq_on(w) ? col(0x9a9a9a, 255) : col(C_FAINT, 255)));
+            if (ef_seq_on(w) || i == pos) draw_fill(x, vy + 6, 8, 8, c); else draw_rect(x, vy + 6, 8, 8, c);
+        }
     }
     stick_hud(a, 14, vy + vh - 38, 0);
     stick_hud(a, SCREEN_W - 14 - 112, vy + vh - 38, 1);
@@ -1077,6 +1221,112 @@ static void draw_edit(App *a) {
     hints(a, chips, 6);
 }
 
+static void draw_seq(App *a) {
+    bool on = get_param(a, P_SEQ_ON) > 0.5f, playing = get_param(a, P_PLAY) > 0.5f;
+    char right[64];
+    if (on && playing) snprintf(right, sizeof right, "PLAYING %s %d BPM", G_MIDDOT, (int)get_param(a, P_SEQ_TEMPO));
+    else snprintf(right, sizeof right, on ? "PAUSED - A ON MAIN PLAYS" : "STOPPED - Y STARTS");
+    top_bar(a, "SEQUENCER", right);
+    int pos = atomic_load(&a->E.seq_pos);
+    int len = (int)get_param(a, P_SEQ_STEPS);
+    int slices = (int)get_param(a, P_SEQ_SLICES);
+    int cur = EF_CLAMP(a->sel[SCR_SEQ], 0, 15);
+    uint32_t cw = seq_get(a, cur);
+    int cur_slice = EF_MIN(ef_seq_slice(cw), slices - 1);
+
+    /* waveform of the region, cut into numbered slices */
+    const int wx = 10, wy = 34, ww = 620, wh = 112;
+    draw_rect(wx, wy, ww, wh, col(C_GRID, 255));
+    EfSample *smp = a->E.cur;
+    if (smp) {
+        int lit = pos >= 0 ? atomic_load(&a->E.seq_slice_ui) : -1;
+        for (int k = 0; k < slices; k++) {
+            int x0 = wx + 2 + k * (ww - 4) / slices, x1 = wx + 2 + (k + 1) * (ww - 4) / slices;
+            if (k == lit) draw_fill(x0, wy + 1, x1 - x0, wh - 2, col(C_ORANGE, 60));
+            if (k == cur_slice) draw_fill(x0, wy + wh - 4, x1 - x0, 3, col(C_WHITE, 255));
+            if (k) draw_fill(x0, wy + 1, 1, wh - 2, col(0x3a3a3a, 255));
+            draw_textf(F_TINY, x0 + 4, wy + 4, k == cur_slice ? col(C_TEXT, 255) : col(C_DIM, 255), AL_LEFT, "%d", k + 1);
+        }
+        /* draw only the region: map it onto the full box */
+        float ra = a->region_a, rb = a->region_b;
+        int mid = wy + wh / 2 + 4;
+        float scale = (wh / 2 - 14) / EF_MAX(0.05f, smp->peak);
+        static SDL_Point pts[2 * 620];
+        int np = 0;
+        for (int c = 0; c < ww - 8; c++) {
+            float f0 = ra + (rb - ra) * c / (ww - 8), f1 = ra + (rb - ra) * (c + 1) / (ww - 8);
+            int o0 = (int)(f0 * EF_OVERVIEW_COLS), o1 = EF_MAX(o0 + 1, (int)(f1 * EF_OVERVIEW_COLS));
+            float mx = 0, mn = 0;
+            for (int o = o0; o < o1 && o < EF_OVERVIEW_COLS; o++) { mx = EF_MAX(mx, smp->ov_max[o]); mn = EF_MIN(mn, smp->ov_min[o]); }
+            if (a->reverse) { float t = mx; mx = -mn; mn = -t; }
+            int y0 = mid - (int)(mx * scale), y1 = mid - (int)(mn * scale);
+            if (y1 - y0 < 1) y1 = y0 + 1;
+            int x = a->reverse ? wx + ww - 5 - c : wx + 4 + c;
+            pts[np].x = x; pts[np].y = (c & 1) ? y1 : y0; np++;
+            pts[np].x = x; pts[np].y = (c & 1) ? y0 : y1; np++;
+        }
+        draw_lines(pts, np, col(0xb4b4b4, 255));
+    } else draw_text(F_SMALL, 320, wy + wh / 2 - 8, col(C_DIM, 255), AL_CENTER, "No sample loaded - R2 opens SAMPLES");
+
+    /* sixteen steps */
+    const int gx = 18, gy = 160, cw_ = 34, gap = 4, ch = 74;
+    for (int i = 0; i < 16; i++) {
+        int x = gx + i * (cw_ + gap);
+        uint32_t w = seq_get(a, i);
+        bool in = i < len, son = ef_seq_on(w);
+        if (son) {
+            static const uint32_t lv[4] = {0x3a3a3a, 0x606060, 0x9a9a9a, 0xe8e8e8};
+            Col fc = col(lv[ef_seq_level(w)], in ? 255 : 90);
+            draw_fill(x, gy, cw_, ch, fc);
+            Col tc = ef_seq_level(w) >= 2 ? col(C_BG, 255) : col(C_TEXT, 255);
+            draw_textf(F_BODY, x + cw_ / 2, gy + 8, tc, AL_CENTER, "%d", EF_MIN(ef_seq_slice(w), slices - 1) + 1);
+            if (ef_seq_pitch(w)) draw_textf(F_TINY, x + cw_ / 2, gy + 34, tc, AL_CENTER, "%+d", ef_seq_pitch(w));
+            for (int r = 0; r < ef_seq_repeat(w) && ef_seq_repeat(w) > 1; r++) draw_fill(x + 5 + r * 7, gy + 52, 4, 4, tc);
+            if (ef_seq_rev(w)) draw_text(F_TINY, x + cw_ - 5, gy + ch - 16, tc, AL_RIGHT, G_LEFT);
+        } else {
+            draw_rect(x, gy, cw_, ch, col(in ? C_FAINT : C_GRID, 255));
+            draw_fill(x + cw_ / 2 - 1, gy + ch / 2 - 1, 3, 3, col(in ? C_FAINT : C_GRID, 255));
+        }
+        if (i == pos) draw_fill(x, gy + ch + 4, cw_, 4, col(C_ORANGE, 255));
+        else if (i % 4 == 0) draw_fill(x, gy + ch + 5, cw_, 2, col(in ? C_FAINT : C_GRID, 255));
+        if (i == cur) { draw_rect(x - 3, gy - 3, cw_ + 6, ch + 6, col(C_ORANGE, 255)); draw_rect(x - 2, gy - 2, cw_ + 4, ch + 4, col(C_ORANGE, 255)); }
+        if (i % 4 == 0) draw_textf(F_TINY, x, gy + ch + 12, col(C_DIM, 255), AL_LEFT, "%d", i + 1);
+    }
+
+    /* the fields: step values on the left, pattern settings on the right */
+    const int fy = 270;
+    draw_text_spaced(F_TINY, 14, fy, col(C_DIM, 255), AL_LEFT, 2, "STEP");
+    draw_textf(F_TINY, 56, fy, col(C_ORANGE, 255), AL_LEFT, "%d%s", cur + 1, ef_seq_on(cw) ? "" : " (off)");
+    draw_text_spaced(F_TINY, 14, fy + 54, col(C_DIM, 255), AL_LEFT, 2, "PATTERN");
+    for (int f = 0; f < SF_COUNT; f++) {
+        bool step_f = f < SF_STEP_N;
+        int col_i = step_f ? f : f - SF_STEP_N;
+        int n = step_f ? SF_STEP_N : SF_COUNT - SF_STEP_N;
+        int bw = (612 - (n - 1) * 6) / n;
+        int x = 14 + col_i * (bw + 6), y = step_f ? fy + 14 : fy + 68;
+        char val[32];
+        if (step_f) {
+            switch (f) {
+            case SF_SLICE: snprintf(val, sizeof val, "%d", EF_MIN(ef_seq_slice(cw), slices - 1) + 1); break;
+            case SF_PITCH: snprintf(val, sizeof val, "%+d st", ef_seq_pitch(cw)); break;
+            case SF_LEVEL: snprintf(val, sizeof val, "%s", k_seq_level[ef_seq_level(cw)]); break;
+            case SF_REPEAT: snprintf(val, sizeof val, "x%d", ef_seq_repeat(cw)); break;
+            default: snprintf(val, sizeof val, "%s", ef_seq_rev(cw) ? "BACKWARD" : "FORWARD"); break;
+            }
+        } else ef_param_format(k_seq_field_param[f], get_param(a, k_seq_field_param[f]), val, sizeof val);
+        bool sel = a->seq_field == f;
+        if (sel) draw_fill(x, y, bw, 36, col(C_WHITE, 255)); else draw_rect(x, y, bw, 36, col(C_GRID, 255));
+        Col lc = sel ? col(0x505050, 255) : col(C_DIM, 255), vc = sel ? col(C_BG, 255) : col(C_TEXT, 255);
+        draw_text_spaced(F_TINY, x + 7, y + 4, lc, AL_LEFT, 1, k_seq_field[f]);
+        draw_text_clipped(F_SMALL, x + 7, y + 17, vc, bw - 10, val);
+    }
+    const char *help = a->seq_field < SF_STEP_N ? k_seq_field_help[a->seq_field] : g_param_info[k_seq_field_param[a->seq_field]].help;
+    draw_text_wrap(F_SMALL, 14, 382, col(C_DIM, 255), 612, 16, help);
+    draw_text(F_TINY, 14, 420, col(C_FAINT, 255), AL_LEFT, "SELECT+X undo   SELECT+Y clear   sticks: effects   L2 freeze");
+    const char *const chips[] = {G_LEFTRIGHT, "STEP", G_UPDOWN, "CHANGE", "L1/R1", "FIELD", "A", "ON/OFF", "X", "DICE", "Y", on ? "STOP" : "START", "B", "BACK"};
+    hints(a, chips, 7);
+}
+
 static void draw_presets(App *a) {
     top_bar(a, "SOUNDS", a->preset_name);
     int *s = &a->sel[SCR_PRESETS];
@@ -1196,6 +1446,15 @@ static const char *k_help_text =
     "PULSE   soft notes on a slow euclidean clock\n"
     "DRIFT   everything wanders slowly and keeps evolving\n"
     "\n"
+    "#SEQUENCER (START > SEQUENCER)\n"
+    "Cuts the sample into slices and plays them on 16 steps, over the texture.\n"
+    "Left/Right pick a step, A switches it on, Up/Down change the field\n"
+    "that L1/R1 select: SLICE, PITCH, LEVEL, REPEAT, DIRECTION for the step;\n"
+    "TEMPO, STEPS, SLICES, SWING, GATE, SHAPE, BED for the whole pattern.\n"
+    "Y starts/stops, X rolls a new pattern, SELECT+X undoes, SELECT+Y clears.\n"
+    "BED sets how much of the granular texture plays underneath.\n"
+    "Tip: set START and END in EDIT SAMPLE to choose what gets sliced.\n"
+    "\n"
     "#KNOBS\n"
     "SIZE grain length  DENSITY grains per second  SCATTER spread\n"
     "POSITION where in the sample  DRIFT wander  EVOLVE self-animation\n"
@@ -1217,7 +1476,7 @@ static const char *k_help_text =
 static void draw_menu(App *a) {
     draw_fill(0, 0, SCREEN_W, SCREEN_H, col(0x000000, 215));
     int n = EF_ARRAY_LEN(k_menu);
-    int x = 60, w = 520, rh = 34, y0 = 48;
+    int x = 60, w = 520, rh = 32, y0 = 44;
     draw_text_spaced(F_TINY, x, 24, col(C_DIM, 255), AL_LEFT, 3, "MENU");
     for (int i = 0; i < n; i++) {
         bool sel = a->sel[SCR_MENU] == i;
@@ -1266,6 +1525,7 @@ void ui_frame(App *a, double dt) {
     case SCR_FX: draw_param_page(a, "EFFECTS", "tape > filter > saturate > echo > reverb"); break;
     case SCR_ORACLE: draw_param_page(a, "DRIFT ORACLE", "generative harmony"); break;
     case SCR_SETTINGS: draw_settings(a); break;
+    case SCR_SEQ: draw_seq(a); break;
     case SCR_PRESETS: draw_presets(a); break;
     case SCR_PROJECTS: draw_projects(a); break;
     case SCR_DIAG: draw_text_page(a, "DIAGNOSTICS", a->diag_text, &a->scroll[SCR_DIAG]);

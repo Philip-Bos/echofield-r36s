@@ -21,6 +21,7 @@ const EfScale g_scales[] = {
 };
 const int g_scale_count = 12;
 const char *const g_window_names[] = {"AUTO", "HANN", "TUKEY", "PERC", "SWELL", "GAUSS"};
+const char *const g_seq_shape_names[] = {"FLAT", "PLUCK", "SOFT"};
 static const char *const k_filter_names[] = {"LOWPASS", "BANDPASS", "HIGHPASS"};
 static const char *const k_bool_names[] = {"OFF", "ON"};
 
@@ -76,6 +77,15 @@ const EfParamInfo g_param_info[P_COUNT] = {
     [P_OR_DRONE] = BOOLP("oracle_drone", "DRONE", 0, "Drone mode: root + fifth bed with a sub-octave, very slow changes."),
     [P_OR_HOLD] = BOOLP("oracle_hold", "HOLD", 0, "Freeze the oracle on its current chord."),
 
+    [P_SEQ_ON] = BOOLP("seq_on", "SEQUENCER", 0, "Plays the step pattern (Y on the SEQUENCER screen)."),
+    [P_SEQ_TEMPO] = {"seq_tempo", "TEMPO", PF_INT, 40, 200, 96, 1, NULL, false, "Tempo in beats per minute. Each step is a 16th note. Hold to change faster."},
+    [P_SEQ_STEPS] = {"seq_steps", "STEPS", PF_INT, 1, 16, 16, 1, NULL, false, "Pattern length. Fewer steps make odd loops against the beat."},
+    [P_SEQ_SLICES] = {"seq_slices", "SLICES", PF_INT, 2, 16, 8, 1, NULL, false, "How many equal slices the sample (between START and END) is cut into."},
+    [P_SEQ_SWING] = CONT("seq_swing", "SWING", 0, 1, 0, 0.05f, false, "Delays every second step for a shuffled, laid-back groove."),
+    [P_SEQ_GATE] = CONT("seq_gate", "GATE", 0.1f, 2, 0.9f, 0.05f, false, "Note length as a share of one step. Above 100% notes ring on over empty steps."),
+    [P_SEQ_SHAPE] = ENUMP("seq_shape", "SHAPE", 2, 0, g_seq_shape_names, false, "Note envelope. FLAT plays the slice as it is, PLUCK fades like a struck string, SOFT swells in and out."),
+    [P_SEQ_BED] = CONT("seq_bed", "BED", 0, 1, 0.3f, 0.05f, false, "Level of the granular texture underneath the pattern. 0 = only the steps."),
+
     [P_MODE] = ENUMP("mode", "MODE", MODE_COUNT - 1, 0, g_mode_names, false, "Scene: how grains are born and move (Y)."),
     [P_PLAY] = BOOLP("play", "PLAY", 1, "Sound on/off (A)."),
     [P_FREEZE] = BOOLP("freeze", "FREEZE", 0, "Freeze: the sound holds still where it is (L2)."),
@@ -116,6 +126,8 @@ void ef_param_format(int id, float v, char *out, size_t n) {
     case P_CUTOFF: { float hz = 30.0f * powf(600.0f, v); if (hz >= 1000) snprintf(out, n, "%.1f kHz", (double)hz / 1000); else snprintf(out, n, "%.0f Hz", (double)hz); } break;
     case P_DLY_TIME: snprintf(out, n, "%.0f ms", (double)v); break;
     case P_OR_RANGE: snprintf(out, n, "%d oct", (int)v); break;
+    case P_SEQ_TEMPO: snprintf(out, n, "%d BPM", (int)v); break;
+    case P_SEQ_STEPS: case P_SEQ_SLICES: snprintf(out, n, "%d", (int)v); break;
     default: snprintf(out, n, "%.0f%%", (double)(v * 100.0f)); break;
     }
 }

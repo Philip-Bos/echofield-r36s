@@ -34,6 +34,11 @@ float ef_window_value(int win, float x) {
         return v;
     }
     case WIN_SWELL: return ef_window_value(WIN_PERC, 1.0f - x);
+    case WIN_GATE: {   /* sequencer note: 2% fade in, flat, 10% fade out (no clicks, keeps the attack) */
+        if (x < 0.02f) return 0.5f - 0.5f * cosf(EF_PI * x / 0.02f);
+        if (x > 0.9f) return 0.5f + 0.5f * cosf(EF_PI * (x - 0.9f) / 0.1f);
+        return 1.0f;
+    }
     case WIN_GAUSS: {
         float g = expf(-0.5f * ((x - 0.5f) / 0.16f) * ((x - 0.5f) / 0.16f));
         float e = expf(-0.5f * (0.5f / 0.16f) * (0.5f / 0.16f));
@@ -85,6 +90,11 @@ bool ef_engine_init(EfEngine *e, int sr, EfParams *params) {
     f->age_gain = 1.0f;
     f->cut_smooth = 1.0f;
     f->dly_time_smooth = 380.0f;
+    uint32_t pat[EF_SEQ_MAX];
+    ef_seq_default_pattern(pat);
+    for (int i = 0; i < EF_SEQ_MAX; i++) atomic_store(&e->seq_steps[i], pat[i]);
+    atomic_store(&e->seq_pos, -1);
+    e->bed_gain = 1.0f;
     ef_engine_reset_state(e);
     for (int i = 0; i < P_COUNT; i++) e->sm[i] = ef_param_get(params, i);
     return true;
@@ -103,6 +113,13 @@ void ef_engine_reset_state(EfEngine *e) {
     e->oracle.nchord = 1;
     e->oracle.chord[0] = 0;
     e->fade_gain = 1.0f;
+    e->seq_running = false;
+}
+
+/* first pattern: walks through the sample slice by slice on the 8ths, accents on the beat */
+void ef_seq_default_pattern(uint32_t *steps) {
+    for (int i = 0; i < EF_SEQ_MAX; i++)
+        steps[i] = ef_seq_pack((i & 1) == 0, i / 2, 0, (i % 8) == 0 ? 3 : 2, false, 1);
 }
 
 void ef_engine_free(EfEngine *e) {
@@ -479,8 +496,122 @@ static void spawn_grain(EfEngine *e, const Ctl *c, int offset, float amp_scale, 
     if (fabsf(tone) < 0.02f) { g->tone_a = 1.0f; g->tone_mix = 0.0f; }
     else if (tone < 0) { g->tone_a = onepole_coef(18000.0f * powf(0.02f, -tone), (float)e->sr); g->tone_mix = -1.0f; }
     else { g->tone_a = onepole_coef(150.0f * powf(30.0f, tone), (float)e->sr); g->tone_mix = 1.0f; }
+    g->gl *= e->bed_gain; g->gr *= e->bed_gain;
     g->zl = g->zr = 0.0f;
+    g->seq = false; g->rel = 1.0f; g->rel_step = 0.0f; g->atk = 1.0f;
     g->active = true;
+}
+
+/* ------------------------------------------------------------------ sequencer notes */
+/* One note = one long grain that reads a slice of the region from its start (or, reversed,
+ * from its end), like a chopped sample on a drum machine pad. The previous note is choked
+ * with a 4 ms release so fast patterns stay clean. len_s: length before GATE. */
+static void seq_note(EfEngine *e, int offset, uint32_t w, double len_samples, float vel_mul) {
+    EfSample *smp = e->cur;
+    if (!smp || smp->frames < 256) return;
+    int slot = -1;
+    for (int i = 0; i < EF_MAX_GRAINS; i++) {
+        EfGrain *g = &e->grains[i];
+        if (!g->active) { if (slot < 0) slot = i; continue; }
+        if (g->seq && g->rel_step == 0.0f) g->rel_step = 1.0f / (0.004f * e->sr);
+    }
+    if (slot < 0) {   /* every voice busy: take the bed grain closest to its end */
+        int best = -1; float left = 1e9f;
+        for (int i = 0; i < EF_MAX_GRAINS; i++) {
+            EfGrain *g = &e->grains[i];
+            if (g->seq) continue;
+            float l = (float)(g->len - g->age);
+            if (l < left) { left = l; best = i; }
+        }
+        if (best < 0) return;
+        slot = best;
+    }
+    EfGrain *g = &e->grains[slot];
+    float ra = atomic_load_explicit(&e->region_a, memory_order_relaxed);
+    float rb = atomic_load_explicit(&e->region_b, memory_order_relaxed);
+    if (rb < ra) { float t = ra; ra = rb; rb = t; }
+    double rs = (double)ra * smp->frames, re = (double)rb * smp->frames;
+    rs = EF_MAX(2.0, rs); re = EF_MIN((double)smp->frames - 4.0, re);
+    if (re - rs < 128.0) return;
+    int slices = EF_CLAMP((int)e->sm[P_SEQ_SLICES], 2, 16);
+    int idx = EF_MIN(ef_seq_slice(w), slices - 1);
+    bool region_rev = atomic_load_explicit(&e->region_reverse, memory_order_relaxed) != 0;
+    int phys = region_rev ? slices - 1 - idx : idx;
+    double slen = (re - rs) / slices;
+    bool rev = ef_seq_rev(w) != region_rev;
+    float st = e->sm[P_PITCH] + atomic_load_explicit(&e->perf_pitch, memory_order_relaxed) + (float)ef_seq_pitch(w);
+    st = EF_CLAMP(st, -36.0f, 36.0f);
+    double inc = ef_semis_to_ratio(st);
+    double start = rs + phys * slen;
+    if (rev) start += slen;
+    double avail = rev ? start - rs : re - start;   /* a long GATE may play on past the slice */
+    double len = len_samples * EF_CLAMP(e->sm[P_SEQ_GATE], 0.1f, 2.0f);
+    len = EF_MIN(len, 2.5 * e->sr);
+    len = EF_MIN(len, avail / inc);
+    if (len < 96.0) return;
+    g->pos = start;
+    g->inc = rev ? -inc : inc;
+    g->len = (int)len; g->age = 0; g->delay = offset;
+    int shape = (int)e->sm[P_SEQ_SHAPE];
+    g->win = (uint8_t)(shape == 1 ? WIN_PERC : (shape == 2 ? WIN_HANN : WIN_GATE));
+    g->wpos = 0.0f;
+    g->wstep = (float)EF_WIN_N / (float)g->len;
+    static const float lvl[4] = {0.3f, 0.55f, 0.8f, 1.0f};
+    float amp = lvl[ef_seq_level(w)] * vel_mul * 0.8f * atomic_load_explicit(&e->sample_gain, memory_order_relaxed);
+    float W = e->sm[P_WIDTH];
+    float pan = 0.5f + ef_rng_bi(&e->rng) * 0.12f * W;
+    float k = smp->channels == 2 ? 1.2f : 1.41421f;
+    g->gl = amp * sqrtf(1.0f - pan) * k; g->gr = amp * sqrtf(pan) * k;
+    g->roff = smp->channels == 2 ? 0.0f : ef_rng_f(&e->rng) * 0.006f * e->sr * W;
+    g->tone_a = 1.0f; g->tone_mix = 0.0f; g->zl = g->zr = 0.0f;
+    g->vis_pitch = st;
+    g->seq = true; g->rel = 1.0f; g->rel_step = 0.0f;
+    g->atk = 0.0f; g->atk_step = 1.0f / (0.002f * e->sr);
+    g->active = true;
+    atomic_store_explicit(&e->seq_slice_ui, idx, memory_order_relaxed);
+    atomic_fetch_add_explicit(&e->seq_note_count, 1, memory_order_relaxed);
+}
+
+/* 16th-note step clock with swing and per-step repeats (ratchets) */
+static void seq_run(EfEngine *e, int n, bool playing) {
+    double step = (double)e->sr * 60.0 / EF_CLAMP(e->sm[P_SEQ_TEMPO], 40.0f, 200.0f) / 4.0;
+    uint32_t aud = atomic_exchange_explicit(&e->seq_audition, 0u, memory_order_relaxed);
+    if (aud & 0x80000000u) seq_note(e, 0, aud & 0x7fffffffu, step / ef_seq_repeat(aud), 1.0f);
+    bool on = playing && e->sm[P_SEQ_ON] > 0.5f;
+    if (!on) {
+        if (e->seq_running) { e->seq_running = false; atomic_store_explicit(&e->seq_pos, -1, memory_order_relaxed); }
+        return;
+    }
+    if (!e->seq_running) { e->seq_running = true; e->seq_step = 0; e->seq_acc = 0.0; e->seq_rat_left = 0; }
+    int len = EF_CLAMP((int)e->sm[P_SEQ_STEPS], 1, EF_SEQ_MAX);
+    double sw = 0.33 * EF_CLAMP(e->sm[P_SEQ_SWING], 0.0f, 1.0f);
+    for (int i = 0; i < n; i++) {
+        e->seq_acc -= 1.0;
+        if (e->seq_acc <= 0.0) {
+            int st = e->seq_step % len;
+            double dur = step * ((st & 1) ? 1.0 - sw : 1.0 + sw);
+            e->seq_acc += dur;
+            e->seq_step = (st + 1) % len;
+            atomic_store_explicit(&e->seq_pos, st, memory_order_relaxed);
+            uint32_t w = atomic_load_explicit(&e->seq_steps[st], memory_order_relaxed);
+            e->seq_rat_left = 0;
+            if (ef_seq_on(w)) {
+                int r = ef_seq_repeat(w);
+                e->seq_cur = w;
+                e->seq_rat_int = dur / r;
+                e->seq_rat_acc = e->seq_rat_int;
+                e->seq_rat_left = r - 1;
+                seq_note(e, i, w, e->seq_rat_int, 1.0f);
+            }
+        } else if (e->seq_rat_left > 0) {
+            e->seq_rat_acc -= 1.0;
+            if (e->seq_rat_acc <= 0.0) {
+                e->seq_rat_acc += e->seq_rat_int;
+                e->seq_rat_left--;
+                seq_note(e, i, e->seq_cur, e->seq_rat_int, 0.85f);
+            }
+        }
+    }
 }
 
 static inline float hermite(const float *d, double pos, int frames) {
@@ -517,6 +648,12 @@ static void render_grains(EfEngine *e, int n) {
             int wi = (int)g->wpos;
             float wf = g->wpos - wi;
             float w = win[wi] + (win[wi + 1] - win[wi]) * wf;
+            if (g->atk < 1.0f) { g->atk += g->atk_step; w *= EF_MIN(g->atk, 1.0f); }
+            if (g->rel_step > 0.0f) {
+                g->rel -= g->rel_step;
+                if (g->rel <= 0.0f) { g->active = false; break; }
+                w *= g->rel;
+            }
             float l, r;
             if (eco) { l = linear(s->L, g->pos, s->frames); r = stereo ? linear(s->R, g->pos, s->frames) : (g->roff != 0.0f ? linear(s->L, g->pos + g->roff, s->frames) : l); }
             else { l = hermite(s->L, g->pos, s->frames); r = stereo ? hermite(s->R, g->pos, s->frames) : (g->roff != 0.0f ? hermite(s->L, g->pos + g->roff, s->frames) : l); }
@@ -536,8 +673,11 @@ static void render_grains(EfEngine *e, int n) {
 
 static void schedule_grains(EfEngine *e, const Ctl *c, int n, float dt) {
     if (!e->cur) return;
-    float gate = e->sm[P_PLAY] > 0.5f ? 1.0f : 0.0f;
-    if (gate <= 0.0f) return;
+    bool playing = e->sm[P_PLAY] > 0.5f;
+    seq_run(e, n, playing);
+    if (!playing) return;
+    e->bed_gain = e->sm[P_SEQ_ON] > 0.5f ? e->sm[P_SEQ_BED] : 1.0f;
+    if (e->bed_gain < 0.01f) return;   /* only the steps: no bed grains at all */
     if (c->clocked) {
         /* PULSE: euclidean pattern on a 16th-note clock */
         float bpm = 30.0f + 90.0f * e->sm[P_MOTION];

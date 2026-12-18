@@ -12,7 +12,7 @@
 
 typedef enum {
     SCR_MAIN, SCR_MENU, SCR_SAMPLES, SCR_EDIT, SCR_GRAIN, SCR_FX,
-    SCR_ORACLE, SCR_PRESETS, SCR_PROJECTS, SCR_SETTINGS, SCR_DIAG, SCR_HELP, SCR_COUNT
+    SCR_ORACLE, SCR_PRESETS, SCR_PROJECTS, SCR_SETTINGS, SCR_DIAG, SCR_HELP, SCR_SEQ, SCR_COUNT
 } EfScreen;
 
 typedef enum {
@@ -104,6 +104,11 @@ typedef struct App {
     int page;                     /* knob page 0..3 (L1/R1) */
     double stick_t;               /* last time a stick moved an effect */
     float stick_vis[4];           /* stick deflection, for the on-screen indicator */
+
+    /* sequencer screen */
+    int seq_field;                /* which value up/down changes (step fields, then pattern fields) */
+    uint32_t seq_undo[16];
+    bool seq_has_undo;
 
     /* browser */
     double browse_t;              /* when the selection last changed (auto-preview) */

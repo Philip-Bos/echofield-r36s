@@ -4,7 +4,7 @@
 #include "compat/minilibc.h"
 #include <stdatomic.h>
 
-#define EF_VERSION "2.0.0"
+#define EF_VERSION "2.1.0"
 #define EF_PROJECT_FORMAT 1
 #define EF_PRESET_FORMAT 1
 

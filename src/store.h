@@ -17,6 +17,8 @@ typedef struct {
     float region_a, region_b;
     bool reverse, normalize;
     bool locks[P_COUNT];
+    uint32_t seq[16];          /* sequencer steps (engine packing) */
+    bool has_seq;
 } EfProject;
 
 typedef struct {
